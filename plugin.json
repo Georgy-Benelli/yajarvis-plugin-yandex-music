@@ -15,7 +15,8 @@
     "network",
     "storage",
     "timers",
-    "commands"
+    "commands",
+    "speaker.volume"
   ],
   "network_allow": [
     "api.music.yandex.net",
@@ -81,6 +82,34 @@
       ],
       "default": "any",
       "hint": "any — любой, russian — русский, not-russian — иностранный."
+    },
+    {
+      "key": "ynison_enabled",
+      "label": "Управление из приложения Яндекс Музыки через Ynison",
+      "type": "bool",
+      "hint": "По умолчанию выключено. Для управления с телефона войдите в тот же аккаунт. Нужна поддержка jarvis.ws."
+    },
+    {
+      "key": "ynison_volume",
+      "label": "Синхронизировать громкость",
+      "type": "bool",
+      "hint": "Меняйте общую громкость колонки на самой станции или в приложении Яндекс Музыки. Работает с поддерживаемым ядром YaJarvis.",
+      "default": true,
+      "visible_if": "ynison_enabled"
+    },
+    {
+      "key": "ynison_name",
+      "label": "Имя устройства в Яндекс Музыке",
+      "type": "text",
+      "default": "YaJarvis",
+      "visible_if": "ynison_enabled"
+    },
+    {
+      "key": "ynison_status",
+      "label": "Состояние Ynison",
+      "type": "textarea",
+      "default": "Ожидание",
+      "visible_if": "ynison_enabled"
     }
   ],
   "actions": [
@@ -97,5 +126,9 @@
       "label": "Как получить токен"
     }
   ],
-  "homepage": "https://github.com/newfpv/yajarvis-plugin-yandex-music"
+  "homepage": "https://github.com/newfpv/yajarvis-plugin-yandex-music",
+  "live_page": true,
+  "types": [
+    "music"
+  ]
 }
