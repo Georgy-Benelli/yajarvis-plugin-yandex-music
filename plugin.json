@@ -16,7 +16,7 @@
     "storage",
     "timers",
     "commands",
-    "speaker.volume"
+    "speaker.volume.sync"
   ],
   "network_allow": [
     "api.music.yandex.net",
