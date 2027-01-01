@@ -20,7 +20,8 @@
   "network_allow": [
     "api.music.yandex.net",
     "*.yandex.net",
-    "*.yandex.ru"
+    "*.yandex.ru",
+    "https://uniproxy.alice.ya.ru"
   ],
   "author": "YaJarvis",
   "min_core": "0.11.3",
@@ -91,6 +92,10 @@
     {
       "id": "wave",
       "label": "Включить Мою волну"
+    },
+    {
+      "id": "phone-settings",
+      "label": "Поиск телефона"
     },
     {
       "id": "token-help",

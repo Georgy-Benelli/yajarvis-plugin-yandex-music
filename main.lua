@@ -2578,11 +2578,396 @@ local function parse_fast_command(raw)
   return nil
 end
 
+-- «Поиск телефона» работает без активного плеера. Только панель выбирает режим,
+-- а звонок возможен только по точной команде. Номер для вызова определяет Яндекс ID.
+local phone = (function()
+  local mode_key, last_key = "phone_search_mode", "phone_search_last_ms"
+  local mode, pending = "off", nil
+  local masks = setmetatable({}, { __mode = "k" })
+  local phrases = {
+    ["позвони мне"] = true,
+    ["позвони на мой телефон"] = true,
+    ["найди телефон"] = true,
+    ["найди мой телефон"] = true,
+    ["где мой телефон"] = true,
+    ["найди айфон"] = true,
+    ["найди мой айфон"] = true,
+    ["где мой айфон"] = true,
+    ["найди мой iphone"] = true,
+    ["где мой iphone"] = true,
+  }
+  local function matches(text)
+    local s = norm(text):gsub("^алиса ", ""):gsub("^джарвис ", ""):gsub("^jarvis ", "")
+    s = s:gsub("^пожалуйста ", ""):gsub(" пожалуйста$", "")
+    return phrases[s] == true
+  end
+
+  local function init()
+    if not jarvis.store or not jarvis.ws then
+      return
+    end
+    local ok, saved = pcall(jarvis.store.get, mode_key)
+    if ok and type(saved) == "string" and (saved == "voice" or saved:match("^account:.+$")) then
+      mode = saved
+    end
+  end
+
+  -- Для звонков недостаточно совпадения имени или псевдонима с аккаунтом.
+  local function resolve(voice)
+    if mode == "voice" then
+      if not voice or voice == "" then
+        return nil
+      end
+      local match
+      for _, acc in ipairs(state.accounts) do
+        if trim(acc.voiceprint_id) == voice then
+          if match then
+            return nil
+          end
+          match = acc
+        end
+      end
+      return match
+    end
+    return find_account_by_id(mode:match("^account:(.+)$"))
+  end
+
+  local function masked(text)
+    local d = text:gsub("%D", "")
+    if #d == 11 and (d:sub(1, 2) == "79" or d:sub(1, 2) == "89") then
+      d = d:sub(2)
+    end
+    if #d ~= 10 or d:sub(1, 1) ~= "9" then
+      return nil
+    end
+    return "+7 *** *** " .. d:sub(-4, -3) .. " " .. d:sub(-2)
+  end
+
+  local function uuid()
+    return (
+      ("xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx"):gsub("[xy]", function(k)
+        return string.format("%x", k == "x" and jarvis.random(0, 15) or jarvis.random(8, 11))
+      end)
+    )
+  end
+
+  local function finish(job, status)
+    if not job or pending ~= job then
+      return
+    end
+    pending = nil
+    if job.timer then
+      pcall(jarvis.timers.cancel, job.timer)
+    end
+    if job.ws then
+      pcall(jarvis.ws.close, job.ws)
+    end
+    job.account, job.token = nil, nil
+    -- Содержимое ответа и ошибки сервера могут включать личные данные.
+    jarvis.log("[YM phone] " .. job.kind .. " " .. status)
+  end
+
+  local function send(job, namespace, name, mid, payload)
+    local event = { header = { namespace = namespace, name = name, messageId = mid }, payload = payload }
+    assert(jarvis.ws.send(job.ws, jarvis.json.encode({ event = event })))
+  end
+
+  local function opened(job)
+    if job.sent then
+      return
+    end
+    local acc = find_account_by_id(job.account.id)
+    if acc ~= job.account or acc.token ~= job.token or jarvis.now() >= job.deadline then
+      return finish(job, "cancelled")
+    end
+    local text
+    if job.kind == "lookup" then
+      text = "Подскажи мой номер телефона"
+    elseif job.kind == "ring" and mode ~= "off" and resolve(job.voice) == acc then
+      text = "Найди мой телефон"
+    else
+      return finish(job, "cancelled")
+    end
+    job.sent = true
+    job.key = uuid()
+    send(job, "System", "SynchronizeState", uuid(), {
+      auth_token = acc.token,
+      uuid = uuid(),
+      lang = "ru-RU",
+      timezone = "Europe/Moscow",
+      clientTime = iso_now(),
+      voice = "levitan",
+    })
+    local now = jarvis.now()
+    -- Резервируем минуту до отправки. При обрыве нельзя знать, начался ли звонок.
+    if job.kind == "ring" then
+      jarvis.store.set(last_key, now)
+      if jarvis.store.get(last_key) ~= now then
+        return finish(job, "guard_failed")
+      end
+    end
+    send(job, "Vins", "TextInput", job.key, {
+      request = {
+        voice_session = false,
+        event = { type = "text_input", text = text },
+        additional_options = { oauth_token = acc.token },
+      },
+      application = {
+        app_id = "yajarvis_music",
+        app_version = "1.0",
+        os_version = "Linux",
+        platform = "lua",
+        uuid = uuid(),
+        lang = "ru-RU",
+        timezone = "Europe/Moscow",
+        timestamp = tostring(math.floor(now / 1000)),
+        client_time = iso_now(),
+      },
+    })
+  end
+
+  local function receive(job, event)
+    if pending ~= job or event.id ~= job.ws then
+      return
+    end
+    if event.type == "open" then
+      return opened(job)
+    end
+    if event.type == "close" or event.type == "error" then
+      return finish(job, "disconnected")
+    end
+    if not job.sent or event.type ~= "text" then
+      return
+    end
+    local ok, obj = pcall(jarvis.json.decode, event.data)
+    if not ok or type(obj) ~= "table" or obj.error then
+      return finish(job, "protocol_error")
+    end
+    local d = obj.directive or {}
+    local head = d.header or {}
+    if head.name == "Error" or head.name == "Failure" then
+      return finish(job, "service_error")
+    end
+    if head.refMessageId ~= job.key or head.name ~= "VinsResponse" then
+      return
+    end
+    local response = (d.payload or {}).response or {}
+    local raw = type(response.card) == "table" and response.card.text
+    if type(raw) ~= "string" then
+      return finish(job, "unconfirmed")
+    end
+    if job.kind == "lookup" then
+      if find_account_by_id(job.account.id) ~= job.account or job.account.token ~= job.token then
+        return finish(job, "cancelled")
+      end
+      masks[job.account] = masked(raw)
+      return finish(job, masks[job.account] and "ok" or "unavailable")
+    end
+    local text = norm(raw)
+    if not text:find("не ") and (text:find("звоню") or text:find("набираю")) then
+      return finish(job, "ack")
+    end
+    finish(job, "unconfirmed")
+  end
+
+  local function start(kind, acc, voice)
+    local job = { kind = kind, account = acc, token = acc.token, voice = voice, deadline = jarvis.now() + 12000 }
+    pending = job
+    local ok = pcall(function()
+      job.timer = jarvis.timers.after(12000, function()
+        finish(job, "timeout")
+      end)
+      job.ws = assert(jarvis.ws.open("wss://uniproxy.alice.ya.ru/uni.ws", { headers = {} }, function(e)
+        if not pcall(receive, job, e) then
+          finish(job, "event_error")
+        end
+      end))
+    end)
+    if not ok then
+      finish(job, "open_failed")
+    end
+    return ok
+  end
+
+  local function command(text, ctx)
+    if mode == "off" or not matches(text) then
+      return nil
+    end
+    local sp = type(ctx) == "table" and ctx.speaker
+    local voice = type(sp) == "table" and sp.confident == true and trim(sp.id) or nil
+    local acc = resolve(voice)
+    if not acc then
+      if mode == "voice" then
+        return "Не удалось определить аккаунт по голосу. Не буду звонить."
+      end
+      return "Выберите аккаунт для звонков в настройках Яндекс Музыки."
+    end
+    if pending and pending.kind == "ring" then
+      return "Уже ищу телефон."
+    end
+    local ok, last = pcall(jarvis.store.get, last_key)
+    if not ok or (last ~= nil and not tonumber(last)) then
+      return "Не удалось проверить время звонка."
+    end
+    if last and jarvis.now() - tonumber(last) < 60000 then
+      return "Запрос уже отправлен. Подождите минуту."
+    end
+    finish(pending, "cancelled")
+    if not start("ring", acc, voice) then
+      return "Не удалось подключиться к Алисе."
+    end
+    return "Ищу телефон."
+  end
+
+  local function save(value)
+    finish(pending, "cancelled")
+    local ok = pcall(function()
+      jarvis.store.set(mode_key, value)
+      assert(jarvis.store.get(mode_key) == value)
+    end)
+    mode = ok and value or "off"
+    if not ok then
+      return {
+        message = "Настройка не сохранена. Проверьте хранилище плагина.",
+      }
+    end
+    if mode == "off" then
+      masks = setmetatable({}, { __mode = "k" })
+      return { message = "Поиск телефона выключен." }
+    end
+    return {
+      message = "Сохранено. Скажите «Позвони мне» или «Где мой телефон?».",
+    }
+  end
+
+  local function select_prompt(message, step, label, options)
+    return { message = message, prompt = { step = step, type = "select", label = label, options = options } }
+  end
+  local function title(acc)
+    return utf8_slice(account_display_label(acc), 1, 60) .. (masks[acc] and " · " .. masks[acc] or "")
+  end
+
+  -- В штатной панели настройки Яндекс Музыки особые. Действия на странице
+  -- плагина позволяют настроить поиск без модификации этой панели.
+  local function action(req)
+    if not jarvis.ws or not jarvis.store then
+      return { message = "Обновите YaJarvis для поддержки WebSocket." }
+    end
+    local step, value = trim(req.step), trim(req.value)
+    if step == "" then
+      local summary = "Поиск выключен."
+      if mode == "voice" then
+        summary = "Только для голосов, привязанных к аккаунтам."
+      elseif mode ~= "off" then
+        local acc = resolve()
+        summary = acc and ("Один номер для всех. " .. title(acc))
+          or "Аккаунт удалён. Выберите другой."
+      end
+      local options = { { value = "fixed", label = "Один аккаунт для всех" } }
+      options[#options + 1] =
+        { value = "voice", label = "По привязкам голосов Яндекс Музыки" }
+      if mode ~= "off" then
+        options[#options + 1] = { value = "lookup", label = "Проверить номер без звонка" }
+        options[#options + 1] = { value = "off", label = "Выключить поиск телефона" }
+      end
+      return select_prompt(
+        summary
+          .. " Поиск использует облачную Алису и вход в Яндекс Музыку.",
+        "mode",
+        "Поиск телефона",
+        options
+      )
+    end
+    if step == "mode" then
+      if value == "off" then
+        return save("off")
+      end
+      if value == "voice" then
+        for _, acc in ipairs(state.accounts) do
+          if trim(acc.voiceprint_id) ~= "" then
+            return select_prompt(
+              "Звонок только при уверенном совпадении голоса с привязкой в Яндекс Музыке. Алиса получит запрос от этого аккаунта.",
+              "confirm",
+              "Включить звонки по голосу?",
+              { { value = "yes", label = "Включить" }, { value = "no", label = "Отмена" } }
+            )
+          end
+        end
+        return {
+          message = "Сначала привяжите голос к аккаунту в разделе «Подключения → Яндекс Музыка».",
+        }
+      end
+      if value == "fixed" or (mode ~= "off" and value == "lookup") then
+        local options = {}
+        for i, acc in ipairs(state.accounts) do
+          options[i] = { value = acc.id, label = i .. ". " .. title(acc) }
+        end
+        if #options == 0 then
+          return { message = "Сначала войдите в Яндекс Музыку." }
+        end
+        local help = value == "fixed"
+            and "Любой рядом с колонкой сможет вызвать звонок на этот номер. Переключение музыки его не изменит."
+          or "Алиса сообщит номер колонке. Сохранится только маска в памяти. Через несколько секунд снова откройте список."
+        return select_prompt(
+          help,
+          value,
+          value == "fixed" and "Включить звонки на аккаунт" or "Номер аккаунта",
+          options
+        )
+      end
+    elseif step == "confirm" and value == "yes" then
+      return save("voice")
+    elseif step == "fixed" or (mode ~= "off" and step == "lookup") then
+      local acc = find_account_by_id(value)
+      if not acc then
+        return { message = "Аккаунт недоступен." }
+      end
+      if step == "fixed" then
+        return save("account:" .. acc.id)
+      end
+      if pending then
+        return { message = "Запрос уже выполняется." }
+      end
+      masks[acc] = nil
+      if not start("lookup", acc) then
+        return { message = "Не удалось подключиться к Алисе." }
+      end
+      return select_prompt(
+        "Запрос отправлен. Подождите пару секунд.",
+        "result",
+        "Проверка номера",
+        { { value = acc.id, label = "Показать результат" } }
+      )
+    elseif step == "result" and mode ~= "off" then
+      local acc = find_account_by_id(value)
+      if pending and pending.kind == "lookup" and pending.account == acc then
+        return select_prompt(
+          "Алиса ещё не ответила.",
+          "result",
+          "Проверка номера",
+          { { value = acc.id, label = "Показать результат" } }
+        )
+      end
+      return {
+        message = acc and masks[acc]
+          or "Не удалось получить номер. Проверьте вход в Яндекс.",
+      }
+    end
+    return { message = "Настройки не изменены." }
+  end
+  local function stop()
+    mode = "off"
+    finish(pending, "cancelled")
+  end
+  return { init = init, command = command, action = action, stop = stop }
+end)()
+
 function init()
   load_accounts()
   load_blocked()
   apply_settings(jarvis.settings)
   load_history()
+  phone.init()
   jarvis.timers.every(500, on_tick)
 end
 
@@ -2591,6 +2976,7 @@ function configure(s)
 end
 
 function stop()
+  phone.stop()
   halt(false)
 end
 
@@ -3260,6 +3646,8 @@ function music(req)
 end
 
 function command(text, ctx)
+  local answer = phone.command(text, ctx)
+  if answer then return answer end
   local act = parse_fast_command(text)
   if not act then return nil end
   if #state.accounts == 0 then
@@ -3352,6 +3740,7 @@ end
 function panel_action(req)
   req = type(req) == "table" and req or {}
   local action = trim(req.action)
+  if action == "phone-settings" then return phone.action(req) end
   if action == "token-help" then
     return {
       message = "Откройте в браузере " .. AUTH_URL .. " , войдите в Яндекс и вставьте токен y0_... или всю итоговую ссылку в поле «OAuth-токен Яндекс Музыки».",
